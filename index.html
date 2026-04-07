@@ -80,9 +80,10 @@
 <progress id="progress" value="0" max="10000"></progress>
 
 <button id="btnRun">1. Collect 10,000 samples</button>
-<button id="btnDownload" disabled>2. Download JSON dump</button>
-<button id="btnCopy" disabled>3. Copy summary to clipboard</button>
-<button id="btnShowJson" disabled>4. Show JSON in textarea (iOS fallback)</button>
+<button id="btnProbe">2. Probe wallet providers</button>
+<button id="btnDownload" disabled>3. Download JSON dump</button>
+<button id="btnCopy" disabled>4. Copy summary to clipboard</button>
+<button id="btnShowJson" disabled>5. Show JSON in textarea (iOS fallback)</button>
 
 <div class="box" id="results" style="display:none;">
   <div class="field"><strong>Run ID</strong> <span class="mono" id="runId"></span></div>
@@ -98,6 +99,13 @@
   <div class="field"><strong>Hardware concurrency</strong> <span class="mono" id="hw"></span></div>
   <div class="field"><strong>Screen</strong> <span class="mono" id="screen"></span></div>
   <div class="field"><strong>crypto.subtle available</strong> <span class="mono" id="subtle"></span></div>
+</div>
+
+<div class="box" id="probeBox" style="display:none;">
+  <div class="field"><strong>Injected wallet providers</strong> <span class="mono" id="providersSummary"></span></div>
+  <div class="field"><strong>EIP-6963 announcements</strong> <span class="mono" id="eip6963Summary"></span></div>
+  <div class="field"><strong>Raw probe result</strong></div>
+  <textarea id="probeOut" style="height:160px;" readonly></textarea>
 </div>
 
 <textarea id="jsonOut" style="display:none;" readonly></textarea>
@@ -118,8 +126,110 @@
 
   var rawBytes = null;
   var summary = null;
+  var probeResult = null;
 
   function byId(id) { return document.getElementById(id); }
+
+  // Passive probe — reads window.* properties, does NOT call any method
+  // that would trigger a permission dialog (no eth_requestAccounts, etc.)
+  function probeInjectedProviders() {
+    var targets = [
+      'ethereum','solana','tron','bitcoin','ton','tonProtocolVersion',
+      'tonkeeper','mytonwallet','starknet','aptos','sui','suiet','petra',
+      'martian','coin98','xfi','keplr','leap','cosmostation','terraWallets',
+      'nearWallet','webln','cardano','polkadot','talisman','subwallet'
+    ];
+    var flagKeys = [
+      'isMetaMask','isTrust','isTrustWallet','isCoinbaseWallet','isCoinbaseBrowser',
+      'isPhantom','isRabby','isBraveWallet','isOkxWallet','isOKExWallet',
+      'isBitKeep','isBitget','isBitgetWallet','isTokenPocket','isImToken',
+      'isMathWallet','isRainbow','isStatus','isExodus','isFrame','isTally',
+      'isTallyHo','isFrontier','isZerion','is1inchWallet','isGamestop',
+      'isAvalanche','isHyperPay','isOpera','isHaloWallet','isHuobiWallet',
+      'isBybitWallet','isBlade','isKucoinWallet','isWombat','isMetaverse',
+      'isXDEFI','isLiquality','isNiftyWallet','isDapper','isFortmatic',
+      'isGSNProvider','isPortis','isAuthereum','isSafePal','isOneKey',
+      'isBackpack','isGlow','isSollet','isSlope','isSolongWallet','isClover',
+      'isMathSolWallet','isBlockWallet','isOneInchIOSWallet','isOneInchAndroidWallet',
+      'isMetaMaskMobile','isWalletConnect','isDefiant','isKeeper','isWaves',
+      'isEnkrypt','isArgent','isFireblocks'
+    ];
+    var report = {};
+    for (var i = 0; i < targets.length; i++) {
+      var name = targets[i];
+      var obj;
+      try { obj = window[name]; } catch (e) { continue; }
+      if (obj == null) continue;
+      var entry = { present: true, type: typeof obj };
+      if (typeof obj === 'object') {
+        var flags = {};
+        for (var j = 0; j < flagKeys.length; j++) {
+          try {
+            var v = obj[flagKeys[j]];
+            if (v !== undefined) flags[flagKeys[j]] = v;
+          } catch (e) {}
+        }
+        entry.flags = flags;
+        var props = [];
+        try {
+          for (var p in obj) props.push(p);
+        } catch (e) {}
+        entry.enumProps = props.slice(0, 100);
+        try { entry.chainId = obj.chainId || null; } catch (e) {}
+        try { entry.networkVersion = obj.networkVersion || null; } catch (e) {}
+        try { entry.selectedAddress = obj.selectedAddress || null; } catch (e) {}
+        try { entry.isConnected = typeof obj.isConnected === 'function' ? obj.isConnected() : null; } catch (e) {}
+        // providers array (multiwallet case)
+        try {
+          if (Array.isArray(obj.providers)) {
+            entry.providersCount = obj.providers.length;
+            entry.providersFlags = obj.providers.map(function(pr) {
+              var pf = {};
+              for (var k = 0; k < flagKeys.length; k++) {
+                try {
+                  var vv = pr[flagKeys[k]];
+                  if (vv !== undefined) pf[flagKeys[k]] = vv;
+                } catch (e) {}
+              }
+              return pf;
+            });
+          }
+        } catch (e) {}
+      }
+      report[name] = entry;
+    }
+    return report;
+  }
+
+  // EIP-6963 async discovery: dispatch request, listen for announcements
+  function probeEIP6963(timeoutMs) {
+    return new Promise(function(resolve) {
+      var providers = [];
+      var seen = {};
+      function handler(ev) {
+        try {
+          var d = ev.detail || {};
+          var info = d.info || {};
+          var key = info.uuid || info.rdns || info.name || Math.random();
+          if (seen[key]) return;
+          seen[key] = true;
+          providers.push({
+            uuid: info.uuid || null,
+            name: info.name || null,
+            rdns: info.rdns || null,
+            icon: info.icon ? '[icon len=' + info.icon.length + ']' : null,
+            hasProvider: !!d.provider
+          });
+        } catch (e) {}
+      }
+      window.addEventListener('eip6963:announceProvider', handler);
+      try { window.dispatchEvent(new Event('eip6963:requestProvider')); } catch (e) {}
+      setTimeout(function() {
+        window.removeEventListener('eip6963:announceProvider', handler);
+        resolve(providers);
+      }, timeoutMs || 500);
+    });
+  }
   function hex(arr) {
     var out = '';
     for (var i = 0; i < arr.length; i++) {
@@ -241,7 +351,11 @@
   function buildPayload() {
     // Include bytes as hex so the JSON is portable
     var bytesHex = hex(rawBytes);
-    return JSON.stringify(Object.assign({}, summary, { bytesHex: bytesHex }), null, 2);
+    return JSON.stringify(
+      Object.assign({}, summary, { bytesHex: bytesHex, providerProbe: probeResult }),
+      null,
+      2
+    );
   }
 
   byId('btnDownload').onclick = function() {
@@ -292,6 +406,48 @@
         byId('status').textContent = 'Clipboard blocked. Select-all + copy from textarea.';
       }
     }
+  };
+
+  byId('btnProbe').onclick = async function() {
+    var btn = byId('btnProbe');
+    btn.disabled = true;
+    byId('status').textContent = 'Probing injected wallet providers (500 ms)...';
+    var injected = probeInjectedProviders();
+    var eip6963 = await probeEIP6963(600);
+    probeResult = {
+      probedAt: new Date().toISOString(),
+      injected: injected,
+      eip6963: eip6963,
+      pageUrl: location.href,
+      referrer: document.referrer || null,
+      origin: location.origin
+    };
+    // Build a compact summary line
+    var names = Object.keys(injected);
+    var presentCount = names.length;
+    var detected = [];
+    if (injected.ethereum) {
+      var f = injected.ethereum.flags || {};
+      var keys = Object.keys(f).filter(function(k) { return f[k] === true; });
+      detected.push('ethereum{' + (keys.join(',') || 'generic') + '}');
+    }
+    for (var i = 0; i < names.length; i++) {
+      if (names[i] !== 'ethereum') detected.push(names[i]);
+    }
+    byId('providersSummary').textContent = presentCount + ' found: ' + (detected.join(' | ') || '(none)');
+    byId('eip6963Summary').textContent = eip6963.length + ' provider(s): ' + eip6963.map(function(p) { return p.name || p.rdns || '?'; }).join(', ');
+    byId('probeOut').value = JSON.stringify(probeResult, null, 2);
+    byId('probeBox').style.display = 'block';
+    byId('status').textContent = 'Probe complete. ' + presentCount + ' injected target(s), ' + eip6963.length + ' EIP-6963 announcement(s).';
+    btn.disabled = false;
+    // Try to persist alongside the summary if a run has completed
+    try {
+      if (summary && summary.runId) {
+        localStorage.setItem(summary.runId + '_probe', JSON.stringify(probeResult));
+      } else {
+        localStorage.setItem('probe_' + Date.now(), JSON.stringify(probeResult));
+      }
+    } catch (e) {}
   };
 
   byId('btnShowJson').onclick = function() {
