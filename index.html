@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Mersenne in the Mini App</title>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #1a1a1a);
+    --hint: var(--tg-theme-hint-color, #888);
+    --btn: var(--tg-theme-button-color, #3390ec);
+    --btn-text: var(--tg-theme-button-text-color, #ffffff);
+    --sec: var(--tg-theme-secondary-bg-color, #f0f0f0);
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    max-width: 680px;
+    margin: 0 auto;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 15px;
+    line-height: 1.4;
+  }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  p { color: var(--hint); font-size: 13px; }
+  .box { padding: 12px; background: var(--sec); border-radius: 10px; margin: 10px 0; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; }
+  button {
+    padding: 14px 16px;
+    font-size: 15px;
+    font-weight: 500;
+    border: none;
+    border-radius: 10px;
+    background: var(--btn);
+    color: var(--btn-text);
+    cursor: pointer;
+    margin: 6px 0;
+    width: 100%;
+  }
+  button:disabled { opacity: 0.4; }
+  .field { margin: 8px 0; }
+  .field strong {
+    display: block;
+    color: var(--hint);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 2px;
+  }
+  progress { width: 100%; height: 18px; margin: 8px 0; }
+  textarea {
+    width: 100%;
+    height: 200px;
+    font-family: ui-monospace, monospace;
+    font-size: 10px;
+    padding: 8px;
+    border-radius: 8px;
+    border: 1px solid var(--hint);
+    background: var(--bg);
+    color: var(--text);
+    resize: vertical;
+  }
+  .small { font-size: 12px; color: var(--hint); }
+</style>
+</head>
+<body>
+
+<h1>Mersenne in the Mini App</h1>
+<p>
+  Calls <code>crypto.getRandomValues()</code> 10,000 times (16 bytes each =
+  160,000 bytes total), hashes the stream with SHA-256, and exports the raw
+  bytes for offline statistical analysis. Run on every Telegram client you
+  can reach (Android, iOS, Desktop Win/Mac/Linux, Web) and compare hashes.
+</p>
+
+<div class="box" id="status">Ready.</div>
+<progress id="progress" value="0" max="10000"></progress>
+
+<button id="btnRun">1. Collect 10,000 samples</button>
+<button id="btnDownload" disabled>2. Download JSON dump</button>
+<button id="btnCopy" disabled>3. Copy summary to clipboard</button>
+<button id="btnShowJson" disabled>4. Show JSON in textarea (iOS fallback)</button>
+
+<div class="box" id="results" style="display:none;">
+  <div class="field"><strong>Run ID</strong> <span class="mono" id="runId"></span></div>
+  <div class="field"><strong>Timestamp (Date.now)</strong> <span class="mono" id="ts"></span></div>
+  <div class="field"><strong>SHA-256 of 160,000-byte stream</strong> <span class="mono" id="sha256"></span></div>
+  <div class="field"><strong>First 48 bytes (hex)</strong> <span class="mono" id="first48"></span></div>
+  <div class="field"><strong>Last 48 bytes (hex)</strong> <span class="mono" id="last48"></span></div>
+  <div class="field"><strong>Duration</strong> <span class="mono" id="dur"></span></div>
+  <div class="field"><strong>navigator.userAgent</strong> <span class="mono" id="ua"></span></div>
+  <div class="field"><strong>navigator.platform</strong> <span class="mono" id="plat"></span></div>
+  <div class="field"><strong>Telegram platform / version</strong> <span class="mono" id="tg"></span></div>
+  <div class="field"><strong>Color scheme / theme</strong> <span class="mono" id="theme"></span></div>
+  <div class="field"><strong>Hardware concurrency</strong> <span class="mono" id="hw"></span></div>
+  <div class="field"><strong>Screen</strong> <span class="mono" id="screen"></span></div>
+  <div class="field"><strong>crypto.subtle available</strong> <span class="mono" id="subtle"></span></div>
+</div>
+
+<textarea id="jsonOut" style="display:none;" readonly></textarea>
+<p class="small" id="hint"></p>
+
+<script>
+(function() {
+  'use strict';
+
+  // Telegram Mini App init (graceful if not in Telegram)
+  var tg = window.Telegram && window.Telegram.WebApp;
+  if (tg) {
+    try { tg.expand(); tg.ready(); } catch (e) {}
+  }
+
+  var SAMPLE_COUNT = 10000;
+  var SAMPLE_SIZE = 16;
+
+  var rawBytes = null;
+  var summary = null;
+
+  function byId(id) { return document.getElementById(id); }
+  function hex(arr) {
+    var out = '';
+    for (var i = 0; i < arr.length; i++) {
+      var b = arr[i].toString(16);
+      out += b.length === 1 ? '0' + b : b;
+    }
+    return out;
+  }
+
+  byId('btnRun').onclick = async function() {
+    var btn = byId('btnRun');
+    var status = byId('status');
+    var progress = byId('progress');
+    btn.disabled = true;
+    status.textContent = 'Collecting 10,000 samples...';
+
+    var buf = new Uint8Array(SAMPLE_COUNT * SAMPLE_SIZE);
+    var pn0 = performance.now();
+    var ts = Date.now();
+
+    // Collect in chunks to keep UI responsive
+    var CHUNK = 500;
+    var tmp = new Uint8Array(SAMPLE_SIZE);
+    for (var i = 0; i < SAMPLE_COUNT; i += CHUNK) {
+      var end = Math.min(i + CHUNK, SAMPLE_COUNT);
+      for (var j = i; j < end; j++) {
+        crypto.getRandomValues(tmp);
+        buf.set(tmp, j * SAMPLE_SIZE);
+      }
+      progress.value = end;
+      await new Promise(function(r) { setTimeout(r, 0); });
+    }
+
+    var pn1 = performance.now();
+
+    // SHA-256 the full stream
+    var hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    var hashHex = hex(new Uint8Array(hashBuf));
+
+    var first48 = hex(buf.slice(0, 48));
+    var last48 = hex(buf.slice(buf.length - 48));
+
+    var tgPlatform = tg ? tg.platform : '(outside Telegram)';
+    var tgVersion = tg ? tg.version : '';
+    var colorScheme = tg ? tg.colorScheme : '';
+
+    var runId = 'run_' + ts + '_' + Math.floor(Math.random() * 1e9).toString(36);
+
+    rawBytes = buf;
+    summary = {
+      runId: runId,
+      timestamp: ts,
+      timestampIso: new Date(ts).toISOString(),
+      performanceNowStart: pn0,
+      performanceNowEnd: pn1,
+      durationMs: pn1 - pn0,
+      sampleCount: SAMPLE_COUNT,
+      sampleSize: SAMPLE_SIZE,
+      totalBytes: buf.length,
+      sha256Full: hashHex,
+      first48BytesHex: first48,
+      last48BytesHex: last48,
+      userAgent: navigator.userAgent,
+      userAgentData: navigator.userAgentData ? JSON.parse(JSON.stringify(navigator.userAgentData)) : null,
+      platform: navigator.platform,
+      language: navigator.language,
+      languages: navigator.languages,
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      deviceMemory: navigator.deviceMemory,
+      screenWidth: screen.width,
+      screenHeight: screen.height,
+      devicePixelRatio: window.devicePixelRatio,
+      timezoneOffset: new Date().getTimezoneOffset(),
+      timezoneName: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      telegramPlatform: tgPlatform,
+      telegramVersion: tgVersion,
+      telegramColorScheme: colorScheme,
+      cryptoSubtleAvailable: typeof crypto.subtle !== 'undefined',
+      cryptoGetRandomValuesAvailable: typeof crypto.getRandomValues !== 'undefined'
+    };
+
+    // Persist to localStorage (best-effort; may fail on strict sandboxes)
+    try {
+      localStorage.setItem(runId + '_summary', JSON.stringify(summary));
+      // base64 of bytes for backup
+      var binStr = '';
+      var CH = 8192;
+      for (var k = 0; k < buf.length; k += CH) {
+        binStr += String.fromCharCode.apply(null, buf.subarray(k, Math.min(k + CH, buf.length)));
+      }
+      localStorage.setItem(runId + '_bytes_b64', btoa(binStr));
+    } catch (e) {
+      console.warn('localStorage save failed:', e);
+    }
+
+    // Fill UI
+    byId('runId').textContent = runId;
+    byId('ts').textContent = ts + ' (' + new Date(ts).toISOString() + ')';
+    byId('sha256').textContent = hashHex;
+    byId('first48').textContent = first48;
+    byId('last48').textContent = last48;
+    byId('dur').textContent = (pn1 - pn0).toFixed(2) + ' ms';
+    byId('ua').textContent = navigator.userAgent;
+    byId('plat').textContent = navigator.platform;
+    byId('tg').textContent = tgPlatform + ' / ' + tgVersion;
+    byId('theme').textContent = colorScheme;
+    byId('hw').textContent = String(navigator.hardwareConcurrency);
+    byId('screen').textContent = screen.width + 'x' + screen.height + ' @' + window.devicePixelRatio + 'x';
+    byId('subtle').textContent = String(typeof crypto.subtle !== 'undefined');
+
+    byId('results').style.display = 'block';
+    status.textContent = 'Done in ' + (pn1 - pn0).toFixed(1) + ' ms. Export the JSON next.';
+
+    byId('btnDownload').disabled = false;
+    byId('btnCopy').disabled = false;
+    byId('btnShowJson').disabled = false;
+  };
+
+  function buildPayload() {
+    // Include bytes as hex so the JSON is portable
+    var bytesHex = hex(rawBytes);
+    return JSON.stringify(Object.assign({}, summary, { bytesHex: bytesHex }), null, 2);
+  }
+
+  byId('btnDownload').onclick = function() {
+    try {
+      var payload = buildPayload();
+      var blob = new Blob([payload], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = summary.runId + '.json';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function() { URL.revokeObjectURL(url); }, 5000);
+      byId('status').textContent = 'Download triggered. If nothing saved (iOS/Telegram), use button 4.';
+    } catch (e) {
+      byId('status').textContent = 'Download failed: ' + e.message + '. Use button 4.';
+    }
+  };
+
+  byId('btnCopy').onclick = async function() {
+    var text = [
+      'RunID:     ' + summary.runId,
+      'Time:      ' + summary.timestampIso,
+      'SHA-256:   ' + summary.sha256Full,
+      'First48:   ' + summary.first48BytesHex,
+      'Last48:    ' + summary.last48BytesHex,
+      'Duration:  ' + summary.durationMs.toFixed(2) + ' ms',
+      'Platform:  ' + summary.telegramPlatform + ' ' + summary.telegramVersion,
+      'UA:        ' + summary.userAgent,
+      'navPlat:   ' + summary.platform,
+      'Lang:      ' + summary.language,
+      'HW:        ' + summary.hardwareConcurrency,
+      'TZ:        ' + summary.timezoneName + ' (off ' + summary.timezoneOffset + ')'
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      byId('status').textContent = 'Summary copied to clipboard.';
+    } catch (e) {
+      if (tg && tg.showAlert) {
+        tg.showAlert(text);
+      } else {
+        var ta = byId('jsonOut');
+        ta.value = text;
+        ta.style.display = 'block';
+        ta.focus();
+        ta.select();
+        byId('status').textContent = 'Clipboard blocked. Select-all + copy from textarea.';
+      }
+    }
+  };
+
+  byId('btnShowJson').onclick = function() {
+    var ta = byId('jsonOut');
+    ta.value = buildPayload();
+    ta.style.display = 'block';
+    ta.focus();
+    try { ta.select(); } catch (e) {}
+    byId('hint').textContent = 'Long-press in the textarea → Select All → Copy. Paste into a note and save.';
+  };
+})();
+</script>
+</body>
+</html>
